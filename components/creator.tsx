@@ -127,7 +127,7 @@ export default function Creator({ initial, initialMedia, edit, duplicate, ready 
       setError(parsed.error.issues[0]?.message ?? 'Review your birthday details.')
       return
     }
-    if (!ready) { setError('Connect a private Vercel Blob store to publish.'); return }
+    if (!ready) { setError('Connect MongoDB Atlas to publish.'); return }
     try {
       const entries = Object.entries(media)
       const refs = []
@@ -217,7 +217,7 @@ export default function Creator({ initial, initialMedia, edit, duplicate, ready 
             {tab === 'theme' && <ThemeEditor theme={fields.theme} template={fields.template} setTheme={theme => set('theme', theme)}/>}
           </fieldset>
           <div className="publish-panel">
-            {!ready && <p className="form-error">Private Vercel Blob storage needs to be connected before you can publish.</p>}
+            {!ready && <p className="form-error">MongoDB Atlas needs to be connected before you can publish.</p>}
             {error && <p className="form-error" role="alert">{error}</p>}
             <p><LockKeyhole size={15}/> Anyone with your link can view the surprise for 48 hours.</p>
             <button className="button button-primary" type="submit" disabled={Boolean(busy) || Boolean(task)}><Gift size={17}/>{busy || (edit ? 'Save changes' : 'Publish surprise')}<ArrowUpRight size={16}/></button>

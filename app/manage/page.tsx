@@ -14,6 +14,6 @@ export default async function ManagePage() {
   return <><SiteNav studio/><main className="shell studio-main"><div className="studio-heading"><div>
     <p className="eyebrow"><Gift size={15}/> YOUR STUDIO</p><h1>My surprises.</h1><p>See which gifts are still active and manage your share links.</p>
   </div><Link href="/create" className="button button-primary"><Gift size={16}/> Create a surprise</Link></div>
-    {!storageReady() && <p className="form-error">Connect a private Vercel Blob store to manage published surprises.</p>}
+    {!storageReady() && <p className="form-error">Connect MongoDB Atlas to manage published surprises.</p>}
     <Management items={items}/></main></>
 }

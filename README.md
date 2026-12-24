@@ -12,27 +12,43 @@ cp .env.example .env.local
 npm run dev
 ```
 
-Open `http://localhost:3000`. The landing page and template demos work immediately. Configure the creator password and session secret to open the creator. Connect a private Vercel Blob store to publish.
+Open `http://localhost:3000`. The landing page and template demos work immediately. Configure the creator password and session secret to open the creator. Connect MongoDB Atlas to publish.
 
 | Environment variable | Purpose |
 | --- | --- |
-| `BLOB_READ_WRITE_TOKEN` | Server-only read/write token from a **private** Blob store. Required locally unless OIDC is configured. Use a separate development store. |
+| `MONGODB_URI` | Server-only Atlas connection string. Set it to the Drivers connection URI for your database user, including the database password. |
+| `MONGODB_DATABASE` | Application database name. Defaults to `wishwithme`. Use a separate database name for preview deployments. |
 | `ADMIN_PASSWORD` | Creator and management password, at least 12 characters. Use a long, unique password. |
 | `SESSION_SECRET` | At least 32 characters of random data. Signs creator sessions and expiry claims. Keep it stable to preserve the HTTP 410 screen for existing expired links after cleanup. Rotating it invalidates sessions. |
 | `CRON_SECRET` | At least 16 characters of random data, used as a bearer secret for cleanup. Workspaces can generate a separate 32-byte secret with `openssl rand -hex 32`. |
 | `APP_ORIGIN` | Canonical HTTPS origin, such as `https://wishwithme.vercel.app`. Used for copy/share/QR links and origin validation. Loopback is inferred for local development. |
-| `BLOB_STORE_ID` | Optional Vercel-managed variable. A connected Blob store can authenticate with Vercel OIDC on the deployed project in place of a read/write token. |
 
 Leave secrets in `.env.local` or Vercel’s encrypted environment settings. Never use a `NEXT_PUBLIC_` prefix for these values. Use independent values for each deployment environment and avoid connecting preview deployments to production personal data.
+
+## Connect MongoDB Atlas
+
+1. In MongoDB Atlas, create or select a project. Open **Database → Create** and create a cluster. A Free cluster is suitable for small personal use. Pick a region close to the Vercel function region.
+2. Under **Database & Network Access → Database Users**, create a database user with password authentication. Grant the built-in `readWrite` role scoped to the **`wishwithme`** database. This password is separate from the WishWithMe creator password. If you choose a different database name, use it consistently in the user’s role and `MONGODB_DATABASE`.
+3. Under **Network Access → IP Access List**, allow the client IP for local testing or your deployment’s static egress IPs. Standard Vercel deployments may use dynamic egress. If you choose Atlas’s `0.0.0.0/0` entry for a dynamic deployment, it permits connections from any network and relies on Atlas authentication and TLS. Use a strong database password and the scoped role.
+4. Return to the cluster and select **Connect → Drivers → Node.js**. Copy the `mongodb+srv://…` string. Substitute your database username and its password for any placeholders. URL-encode reserved characters in the password. The cluster host must come from the Atlas-provided URI.
+5. Locally, put the full URI in **`.env.local`** as `MONGODB_URI` and set `MONGODB_DATABASE=wishwithme`. In Vercel, add the same two names under **Settings → Environment Variables** and redeploy. Editing `.env.example` does not configure either environment.
+6. The application creates the `wishwithme` database, the `birthdays` and `birthday_media` collections, and their indexes on the first database connection. There is no need to create these manually. Sign in, open **My surprises**, and publish a test birthday to check the connection.
+
+```dotenv
+MONGODB_URI=mongodb+srv://YOUR_DB_USER:YOUR_ENCODED_DB_PASSWORD@YOUR_ATLAS_HOST/?retryWrites=true&w=majority
+MONGODB_DATABASE=wishwithme
+```
+
+Keep the actual URI out of Git and chat. If you use a local MongoDB server for development, use a replica set. MongoDB transactions require a replica set or a sharded cluster.
 
 ## Deploy to Vercel
 
 1. Commit the source and push it to a GitHub repository. For a new local repository, use `git init -b main`, `git add .`, and `git commit -m "Build WishWithMe"`. Add your empty GitHub repository as `origin` and push with `git push -u origin main`.
 2. In Vercel, choose **Add New → Project**, import the GitHub repository, and choose **Next.js**. Use the repository root, the default install/build commands, and Node.js 22 or 24.
-3. In the project’s **Storage** tab, create a **Blob** store and set its access to **Private**. Connect the store to the project. Use its generated OIDC configuration or set a private store’s `BLOB_READ_WRITE_TOKEN`. A public store cannot be used for this project.
+3. Follow **Connect MongoDB Atlas** above and set `MONGODB_URI` and `MONGODB_DATABASE` in Vercel.
 4. In **Settings → Environment Variables**, configure the secrets above. Set `APP_ORIGIN` to the production domain. If the domain is assigned after the first deployment, set the variable and redeploy.
 5. Deploy the project. Confirm recipients can open production links without Vercel Deployment Protection or a Vercel login. The application password continues to protect the creator and management routes.
-6. In **Settings → Cron Jobs**, confirm Vercel registered `/api/cleanup`. The checked-in `vercel.json` schedules cleanup at 04:00 UTC daily. Vercel supplies the `CRON_SECRET` bearer header. Cron runs on production deployments. On Pro, you can change the expression to `0 * * * *` for hourly cleanup.
+6. In **Settings → Cron Jobs**, confirm Vercel registered `GET /api/cleanup`. The checked-in `vercel.json` schedules cleanup at 04:00 UTC daily. Vercel supplies the `CRON_SECRET` bearer header. Cron runs on production deployments. On Pro, you can change the expression to `0 * * * *` for hourly cleanup.
 
 To manually verify the cleanup endpoint with an authorized deployment, load the environment variables locally and run:
 
@@ -52,37 +68,27 @@ curl --fail-with-body -H "Authorization: Bearer $CRON_SECRET" "$APP_ORIGIN/api/c
 
 ## Storage and expiry
 
-Published data exists in Vercel Blob. Each birthday folder uses the random part of its public ID as its storage key.
+MongoDB Atlas is the only server storage. `birthdays` stores each versioned snapshot. `birthday_media` stores each image or audio file in a separate document with its own expiry. Each upload is capped at 4 MB, below MongoDB’s 16 MiB document limit. A transaction commits the settings and files together. Editing uses revision checks and preserves the original expiry. Deleting a birthday removes its settings and associated media in one transaction.
 
-```text
-birthdays/<random-key>/
-  config.json
-  cover.webp
-  photo-01.webp
-  gift-photo.webp
-  background.webp
-  music.mp3
-  revisions/<random-revision>/…  # New or replaced media from edits
-staging/<random-upload>/…       # Temporary validated uploads
-```
+Each share ID has a 144-bit random component and a signed publication timestamp. The server saves `createdAt` and `expiresAt` in the birthday record and stops serving the page and media when its clock reaches the expiry. The signed timestamp lets the app keep returning HTTP 410 after the database deletes the record. Recipient responses use `no-store`. Only the server connects to Atlas. A recipient can keep any photos or cards they already downloaded.
 
-`config.json` is a versioned snapshot containing text, dates, template, wrapping, all theme colors and properties, and private media paths. The server saves `createdAt` and `expiresAt` during publication using the server clock. Each share ID has a 144-bit random component and a signed publication timestamp, so the application can still identify a genuine expired link after its files have been removed. Birthdays and media are authorized with each request. Recipient responses use `no-store`. Images and audio are streamed through the app with no storage credentials or private Blob URLs sent to the client. The browser can keep copies of photos or cards it already received, including downloads made by a recipient.
+The protected `GET /api/cleanup` API removes birthday records and associated media whose expiry is at or before the current server time. It also removes expired staged uploads. It returns the number of birthday and media records deleted during the call. MongoDB TTL indexes on both collections independently remove the same expired records in the background, so the API can report zero if Atlas has already cleaned them up. Physical cleanup can lag behind the access cutoff.
 
-Cleanup deletes expired configs and associated objects, abandoned staging uploads, and old unreferenced media. Config writes and deletes use ETags for concurrency safety. Uploads and edits use unique paths. If an upload or write is interrupted, an orphaned object can remain until cleanup. The 48-hour access boundary is independent of cleanup timing. Staging objects also have a one-day Blob TTL as a fallback. Published objects are removed by the cleanup job.
+The in-process burst limit is a best-effort throttle per warm instance. It complements the single administrator password, same-origin checks and fixed per-request limits. For public traffic at higher volumes, configure Vercel Firewall policies and monitor Atlas usage.
 
-The in-process burst limit is a best-effort throttle per warm instance. It complements the single administrator password, same-origin checks and fixed per-request limits. For public landing traffic at higher volumes, configure Vercel Firewall policies and monitor Blob operations. People who already have an active link can share it onward.
+A former Blob-based deployment needs a fresh publish to move an existing surprise to Atlas. This version does not read old Blob data.
 
 ## Plan limits
 
 The checked-in configuration targets **Vercel Hobby** for personal use or **Pro** for commercial use or more usage. Hobby supports once-daily Cron within the scheduled UTC hour. Pro supports more frequent and more precise schedules. An expired link returns 410 at the access boundary even if daily cleanup has yet to run.
 
-Vercel’s default request limit is 4.5 MB per function invocation. WishWithMe sends files individually and caps each request at 4,000,000 media bytes. Local crop inputs are capped at 35 MB and 40 megapixels, and WebP output is capped at 1,600 pixels on its longest side. The server independently validates and re-encodes public-facing images. Streamed responses use the application’s bandwidth and private Blob reads also consume Blob/CDN resources. The app declares up to 60 seconds for publication and 180 seconds for cleanup, within the documented 300-second Hobby Fluid Compute maximum. At higher volumes, review function concurrency and the cost of reading JSON configs and listing storage.
+Vercel’s default request limit is 4.5 MB per function invocation. WishWithMe sends files individually and caps each request at 4,000,000 media bytes. Local crop inputs are capped at 35 MB and 40 megapixels, and WebP output is capped at 1,600 pixels on its longest side. The server independently validates and re-encodes public-facing images. Media responses use the application’s bandwidth. The Atlas cluster also has storage, connection and transfer limits. The app declares up to 60 seconds for publication and 180 seconds for cleanup, within the documented 300-second Hobby Fluid Compute maximum. At higher volumes, review function concurrency and the cost of reading JSON configs and listing storage.
 
-At verification time Hobby included 1 GB/month of Blob storage, 10 GB of Blob transfer, 10,000 simple operations and 2,000 advanced operations. Storage limits apply across the team’s usage as documented by Vercel. Uploads, copies and listings consume advanced operations. Blob becomes unavailable when Hobby limits are reached. Check the current limits and pricing before launch.
+Review Atlas’s limits for the selected cluster tier, especially total storage and concurrent connections. The Atlas Free tier is suitable for a small number of personal surprises.
 
-- [Vercel private Blob storage](https://vercel.com/docs/vercel-blob/private-storage)
-- [Vercel Blob SDK reference](https://vercel.com/docs/vercel-blob/using-blob-sdk)
-- [Vercel Blob usage and pricing](https://vercel.com/docs/vercel-blob/usage-and-pricing)
+- [Connect an application to Atlas](https://www.mongodb.com/docs/atlas/connect-your-application/)
+- [Atlas Free cluster limits](https://www.mongodb.com/docs/atlas/reference/free-shared-limitations/)
+- [MongoDB TTL indexes](https://www.mongodb.com/docs/manual/core/index-ttl/)
 - [Vercel Function limits](https://vercel.com/docs/functions/limitations)
 - [Vercel Cron usage and pricing](https://vercel.com/docs/cron-jobs/usage-and-pricing)
 
@@ -97,13 +103,13 @@ npx playwright install chromium
 npm run test:e2e
 ```
 
-The Playwright suite runs the production build against a local, test-only Blob HTTP fixture while using the official SDK in the application. It also advances a test clock to inspect the 410 response and verify physical cleanup. Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to use a system Chromium. Use a separate real private store for a Vercel smoke test after deployment. CI and the test fixture never need production secrets.
+The Playwright suite uses the official MongoDB driver and starts a real, disposable, single-node MongoDB replica set on loopback for the production build. Install `mongod` (MongoDB 8.0 recommended), or point `MONGOD_BINARY` to its executable before running the suite. The test clock simulates 48 hours passing and the suite inspects the database after cleanup. Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to use system Chromium. A Vercel smoke test requires an Atlas database user and the Atlas network access configuration.
 
 ## Project map
 
 - `app/` contains the public pages, creator and management pages, plus the API routes.
 - `components/` contains the creator, theme studio, media editing, sharing, and the recipient journey.
 - `data/templates.json` contains the twelve template defaults.
-- `lib/storage.ts` implements private Blob storage, saves, edits, deletion, and cleanup.
+- `lib/storage.ts` implements MongoDB storage, saves, edits, deletion, and cleanup.
 - `proxy.ts` returns a styled 410 document for expired share URLs before rendering.
-- `tests/` contains validation and browser tests, the isolated Blob fixture, and the test clock.
+- `tests/` contains validation and browser tests, the isolated MongoDB replica set, and the test clock.

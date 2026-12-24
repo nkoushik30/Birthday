@@ -10,7 +10,7 @@ export async function POST(request: Request) {
     requireOrigin(request)
     await requireAdmin()
     throttle(request, 'upload', 45)
-    if (!storageReady()) throw new AppError(503, 'Connect a private Vercel Blob store before uploading.')
+    if (!storageReady()) throw new AppError(503, 'Connect MongoDB Atlas before uploading.')
     const role = roleSchema.safeParse(new URL(request.url).searchParams.get('role'))
     if (!role.success) throw new AppError(400, 'Choose a valid media slot.')
     const mime = request.headers.get('content-type') ?? ''

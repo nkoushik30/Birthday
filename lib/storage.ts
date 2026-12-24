@@ -1,189 +1,179 @@
-import { BlobPreconditionFailedError, copy, del, get, list, put } from '@vercel/blob'
-import { AppError, isExpired, LIFETIME, newBirthdayId, randomId, signedExpiry } from './access'
-import { assetFilename, birthdayId, publishSchema, shortId, type SavedBirthday } from './model'
+import { Binary, MongoClient, type Collection } from 'mongodb'
 import type { z } from 'zod'
+import { AppError, isExpired, LIFETIME, newBirthdayId, randomId, signedExpiry } from './access'
+import { birthdayId, publishSchema, type SavedBirthday } from './model'
 
-const prefixes = { birthdays: 'birthdays/', staging: 'staging/' }
-const privateAccess = 'private' as const
-const grace = 2 * 60 * 60 * 1000
-const folderKey = (id: string) => id.split('.')[0]
-const birthdayPath = (id: string) => prefixes.birthdays + folderKey(id) + '/'
-const configPath = (id: string) => birthdayPath(id) + 'config.json'
-const tempPath = (ref: string, role: string) => `${prefixes.staging}${ref}/${assetFilename(role)}`
+type BirthdayRecord = { _id: string; purgeAt: Date; config: SavedBirthday }
+type MediaRecord = { _id: string; birthday: string | null; role: string; purgeAt: Date; data: Binary }
+
+const STAGING_LIFETIME = 2 * 60 * 60 * 1000
+const CONNECTION_OPTIONS = {
+  appName: 'wishwithme',
+  maxPoolSize: 10,
+  maxIdleTimeMS: 60_000,
+  serverSelectionTimeoutMS: 8_000,
+  connectTimeoutMS: 8_000,
+}
+type Store = {
+  client: MongoClient
+  birthdays: Collection<BirthdayRecord>
+  media: Collection<MediaRecord>
+}
+let connection: Promise<Store> | undefined
+
+export const storageReady = () => Boolean(process.env.MONGODB_URI)
 export const typeFor = (role: string) => role === 'music' ? 'audio/mpeg' : 'image/webp'
-export const storageReady = () => Boolean(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID)
-const options = (contentType: string) => ({ access: privateAccess, contentType, cacheControlMaxAge: 60, abortSignal: AbortSignal.timeout(18_000) })
-const getPrivate = (path: string, useCache: boolean) => get(path, { access: privateAccess, useCache, abortSignal: AbortSignal.timeout(10_000) })
+const notFound = () => new AppError(404, 'Birthday surprise not found.')
+const expired = () => new AppError(410, 'This birthday surprise has completed its journey.')
+const conflict = () => new AppError(409, 'This surprise changed in another window. Reload before saving.')
+
+async function store() {
+  const uri = process.env.MONGODB_URI
+  if (!uri) throw new AppError(503, 'Connect MongoDB Atlas before publishing.')
+  if (!connection) {
+    const client = new MongoClient(uri, CONNECTION_OPTIONS)
+    connection = (async () => {
+      await client.connect()
+      const db = client.db(process.env.MONGODB_DATABASE || 'wishwithme')
+      const birthdays = db.collection<BirthdayRecord>('birthdays')
+      const media = db.collection<MediaRecord>('birthday_media')
+      await Promise.all([
+        birthdays.createIndex({ purgeAt: 1 }, { expireAfterSeconds: 0 }),
+        media.createIndexes([
+          { key: { purgeAt: 1 }, expireAfterSeconds: 0 },
+          { key: { birthday: 1 }, name: 'media_by_birthday' },
+        ]),
+      ])
+      return { client, birthdays, media }
+    })().catch(async (error: unknown) => {
+      await client.close().catch(() => undefined)
+      connection = undefined
+      throw error
+    })
+  }
+  return connection
+}
 
 export async function stage(role: string, content: Buffer) {
+  const { media } = await store()
   const ref = randomId()
-  await put(tempPath(ref, role), Buffer.from(content), { ...options(typeFor(role)), ttlDays: 1 })
+  await media.insertOne({
+    _id: ref, birthday: null, role, data: new Binary(content),
+    purgeAt: new Date(Date.now() + STAGING_LIFETIME),
+  })
   return ref
-}
-async function readConfig(path: string) {
-  const result = await getPrivate(path, false)
-  if (!result || result.statusCode !== 200) return null
-  const config = await new Response(result.stream).json() as SavedBirthday
-  return { config, etag: result.blob.etag, url: result.blob.url }
 }
 export async function loadBirthday(id: string) {
   if (!birthdayId.test(id) || !storageReady()) return null
-  const entry = await readConfig(configPath(id))
-  return entry?.config.id === id ? entry : null
+  const { birthdays } = await store()
+  const entry = await birthdays.findOne({ _id: id })
+  return entry ? { config: entry.config, etag: entry.config.revision } : null
 }
 export async function activeBirthday(id: string) {
-  const entry = await loadBirthday(id)
-  if (entry) {
-    if (isExpired(entry.config.expiresAt)) throw new AppError(410, 'This birthday surprise has completed its journey.')
-    return entry
-  }
   const expiry = signedExpiry(id)
-  if (expiry !== null && Date.now() >= expiry) throw new AppError(410, 'This birthday surprise has completed its journey.')
-  throw new AppError(404, 'Birthday surprise not found.')
+  if (expiry !== null && Date.now() >= expiry) throw expired()
+  const entry = await loadBirthday(id)
+  if (!entry) throw notFound()
+  if (isExpired(entry.config.expiresAt)) throw expired()
+  return entry
 }
 
-async function* scan(prefix: string) {
-  let cursor: string | undefined
-  do {
-    const page = await list({ prefix, cursor, limit: 1000, abortSignal: AbortSignal.timeout(18_000) })
-    yield* page.blobs
-    cursor = page.hasMore ? page.cursor : undefined
-  } while (cursor)
-}
-async function remove(paths: string[]) {
-  for (let offset = 0; offset < paths.length; offset += 100) await del(paths.slice(offset, offset + 100), { abortSignal: AbortSignal.timeout(18_000) })
-}
-async function removeFolder(prefix: string, olderThan = Infinity) {
-  const paths: string[] = []
-  for await (const blob of scan(prefix)) {
-    if (blob.uploadedAt.getTime() < olderThan && !blob.pathname.endsWith('/config.json')) paths.push(blob.url)
-  }
-  await remove(paths)
-  return paths.length
-}
 export async function listBirthdays() {
   if (!storageReady()) return []
-  const configs: SavedBirthday[] = []
-  let paths: string[] = []
-  const read = async () => {
-    const entries = await Promise.all(paths.map(readConfig))
-    for (const entry of entries) if (entry) configs.push(entry.config)
-    paths = []
-  }
-  for await (const blob of scan(prefixes.birthdays)) {
-    if (!/^birthdays\/[\w-]{24}\/config\.json$/.test(blob.pathname)) continue
-    paths.push(blob.pathname)
-    if (paths.length === 8) await read()
-  }
-  await read()
-  return configs.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  const { birthdays } = await store()
+  return (await birthdays.find().sort({ 'config.createdAt': -1 }).toArray()).map(record => record.config)
 }
 
 export async function publishBirthday(input: z.infer<typeof publishSchema>) {
-  if (!storageReady()) throw new AppError(503, 'Connect a private Vercel Blob store before publishing.')
+  const { client, birthdays, media } = await store()
   const { assets: refs, edit, duplicate, ...fields } = input
-  const source = edit || duplicate ? await activeBirthday(edit?.id ?? duplicate!) : null
-  if (edit && source?.etag !== edit.version) throw new AppError(409, 'This surprise changed in another window. Reload before saving.')
-  const key = edit ? folderKey(edit.id) : randomId()
-  const revision = randomId()
-  const destination = birthdayPath(key) + (edit ? `revisions/${revision}/` : '')
-  const assets: SavedBirthday['assets'] = {}
-  const copied: string[] = []
-  let writingConfig = false
-  try {
-    // Wait for all in-flight copies before attempting rollback.
-    const results = await Promise.allSettled(refs.map(async ({ role, ref }) => {
-      const origin = ref === 'existing' ? source?.config.assets[role] : tempPath(ref, role)
-      if (!origin) throw new AppError(422, 'One of the photos is no longer available.')
-      if (edit && ref === 'existing') {
-        assets[role] = origin
-        return
-      }
-      if (ref !== 'existing') {
-        const staged = await getPrivate(origin, false)
-        if (!staged || staged.statusCode !== 200) throw new AppError(422, 'An upload is missing. Select the file again.')
-        await staged.stream.cancel()
-      }
-      const path = destination + assetFilename(role)
-      const media = await copy(origin, path, options(typeFor(role)))
-      copied.push(media.url)
-      assets[role] = path
-    }))
-    const rejected = results.find(result => result.status === 'rejected')
-    if (rejected?.status === 'rejected') throw rejected.reason
-    if (source && isExpired(source.config.expiresAt)) throw new AppError(410, 'This surprise expired while saving.')
-    const createdAt = Date.now()
-    const config: SavedBirthday = {
-      ...fields, schemaVersion: 1, id: edit?.id ?? newBirthdayId(key, createdAt), revision, assets,
-      createdAt: edit && source ? source.config.createdAt : new Date(createdAt).toISOString(),
-      expiresAt: edit && source ? source.config.expiresAt : new Date(createdAt + LIFETIME).toISOString(),
+  const originalId = edit?.id ?? duplicate
+  return client.withSession(session => session.withTransaction(async () => {
+    const source = originalId ? await birthdays.findOne({ _id: originalId }, { session }) : null
+    if (originalId) {
+      const expiry = signedExpiry(originalId)
+      if (expiry !== null && Date.now() >= expiry) throw expired()
+      if (!source) throw notFound()
+      if (isExpired(source.config.expiresAt)) throw expired()
+      if (edit && source.config.revision !== edit.version) throw conflict()
     }
-    writingConfig = true
-    await put(configPath(config.id), JSON.stringify(config), {
-      ...options('application/json'), ...(edit && source ? { allowOverwrite: true, ifMatch: source.etag } : {}),
-    })
+
+    const assets: SavedBirthday['assets'] = {}
+    const needsCopy = new Map<string, { from: string; birthday: string | null }>()
+    for (const { role, ref } of refs) {
+      if (ref === 'existing') {
+        const previous = source?.config.assets[role]
+        if (!source || !previous) throw new AppError(422, 'One of the published photos is no longer available.')
+        if (edit) assets[role] = previous
+        else needsCopy.set(role, { from: previous, birthday: source._id })
+      } else {
+        needsCopy.set(role, { from: ref, birthday: null })
+      }
+    }
+    const copies = needsCopy.size
+      ? await media.find({ _id: { $in: [...needsCopy.values()].map(({ from }) => from) } }, { session }).toArray()
+      : []
+    const byId = new Map(copies.map(record => [record._id, record]))
+    const createdAt = Date.now()
+    if (source && isExpired(source.config.expiresAt, createdAt)) throw expired()
+    const id = edit?.id ?? newBirthdayId(randomId(), createdAt)
+    const expiresAt = edit && source ? source.config.expiresAt : new Date(createdAt + LIFETIME).toISOString()
+    const purgeAt = new Date(expiresAt)
+    const pending: MediaRecord[] = []
+    for (const [role, { from, birthday }] of needsCopy) {
+      const record = byId.get(from)
+      if (!record || record.role !== role || record.birthday !== birthday || record.purgeAt.getTime() <= createdAt) {
+        throw new AppError(422, 'A photo or audio upload is missing or expired. Select the file again.')
+      }
+      const key = randomId()
+      pending.push({ _id: key, birthday: id, role, purgeAt, data: record.data })
+      assets[role] = key
+    }
+    const config: SavedBirthday = {
+      ...fields, schemaVersion: 1, id, assets, revision: randomId(),
+      createdAt: edit && source ? source.config.createdAt : new Date(createdAt).toISOString(),
+      expiresAt,
+    }
+
+    if (edit) {
+      const result = await birthdays.updateOne({ _id: id, 'config.revision': edit.version }, { $set: { config } }, { session })
+      if (result.matchedCount !== 1) throw conflict()
+    } else {
+      await birthdays.insertOne({ _id: id, config, purgeAt }, { session })
+    }
+    if (pending.length) await media.insertMany(pending, { session })
+    if (edit) await media.deleteMany({ birthday: id, _id: { $nin: Object.values(assets) } }, { session })
     return config
-  } catch (error) {
-    const conflict = error instanceof BlobPreconditionFailedError
-    // A transport error at commit can be ambiguous. Cleanup can safely remove unreferenced objects later.
-    if (!writingConfig || conflict) await remove(copied).catch(() => undefined)
-    if (conflict) throw new AppError(409, 'This surprise changed in another window. Reload before saving.')
-    throw error
-  }
+  }, { maxCommitTimeMS: 8_000 }))
 }
+
 export async function readMedia(id: string, role: string) {
   const { config } = await activeBirthday(id)
-  const path = config.assets[role]
-  if (!path || !path.startsWith(birthdayPath(id))) throw new AppError(404, 'Media not found.')
-  const result = await getPrivate(path, true)
-  if (isExpired(config.expiresAt)) {
-    if (result?.statusCode === 200) await result.stream.cancel()
-    throw new AppError(410, 'This birthday surprise has completed its journey.')
-  }
-  if (!result || result.statusCode !== 200) throw new AppError(404, 'Media not found.')
-  return result
+  const key = config.assets[role]
+  if (!key) throw new AppError(404, 'Media not found.')
+  const { media } = await store()
+  const result = await media.findOne({ _id: key, birthday: id, role })
+  if (isExpired(config.expiresAt)) throw expired()
+  if (!result) throw new AppError(404, 'Media not found.')
+  return { data: Uint8Array.from(result.data.value()), expiresAt: config.expiresAt }
 }
 
 export async function deleteBirthday(id: string) {
-  const entry = await loadBirthday(id)
-  if (!entry) throw new AppError(404, 'Birthday surprise not found.')
-  try { await del(entry.url, { ifMatch: entry.etag, abortSignal: AbortSignal.timeout(18_000) }) }
-  catch (error) {
-    if (error instanceof BlobPreconditionFailedError) throw new AppError(409, 'This surprise changed. Reload and try again.')
-    throw error
-  }
-  await removeFolder(birthdayPath(id))
+  if (!birthdayId.test(id)) throw notFound()
+  const { client, birthdays, media } = await store()
+  await client.withSession(session => session.withTransaction(async () => {
+    const result = await birthdays.deleteOne({ _id: id }, { session })
+    if (result.deletedCount !== 1) throw notFound()
+    await media.deleteMany({ birthday: id }, { session })
+  }, { maxCommitTimeMS: 8_000 }))
 }
 
 export async function cleanup(now = Date.now()) {
-  if (!storageReady()) throw new AppError(503, 'Private Blob storage is not connected.')
-  const groups = new Map<string, { url: string; pathname: string; uploadedAt: Date }[]>()
-  for await (const blob of scan(prefixes.birthdays)) {
-    const key = blob.pathname.split('/')[1]
-    if (!shortId.test(key)) continue
-    const group = groups.get(key) ?? []
-    group.push(blob)
-    groups.set(key, group)
-  }
-  let expired = 0
-  let objects = await removeFolder(prefixes.staging, now - grace)
-  for (const [key, blobs] of groups) {
-    const entry = await readConfig(configPath(key))
-    if (entry && isExpired(entry.config.expiresAt, now)) {
-      try { await del(entry.url, { ifMatch: entry.etag, abortSignal: AbortSignal.timeout(18_000) }) }
-      catch (error) {
-        if (error instanceof BlobPreconditionFailedError) continue
-        throw error
-      }
-      expired++
-      objects += await removeFolder(birthdayPath(key))
-      continue
-    }
-    const inUse = new Set(Object.values(entry?.config.assets ?? {}))
-    const unused = blobs.filter(blob => !blob.pathname.endsWith('/config.json')
-      && !inUse.has(blob.pathname) && blob.uploadedAt.getTime() < now - grace)
-    await remove(unused.map(blob => blob.url))
-    objects += unused.length
-  }
-  return { expired, objects }
+  const { birthdays, media } = await store()
+  const deadline = new Date(now)
+  const [records, objects] = await Promise.all([
+    birthdays.deleteMany({ purgeAt: { $lte: deadline } }),
+    media.deleteMany({ purgeAt: { $lte: deadline } }),
+  ])
+  return { expired: records.deletedCount, objects: objects.deletedCount }
 }

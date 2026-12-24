@@ -1,4 +1,4 @@
-import { AppError, fail, noStore, signedExpiry } from '@/lib/access'
+import { AppError, fail, isExpired, noStore } from '@/lib/access'
 import { roleSchema } from '@/lib/model'
 import { readMedia, typeFor } from '@/lib/storage'
 
@@ -13,9 +13,8 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       headers.set('Accept-Ranges', 'bytes')
       const range = request.headers.get('range')
       if (range) {
-        const buffer = await new Response(result.stream).arrayBuffer()
-        const expiry = signedExpiry(id)
-        if (expiry !== null && Date.now() >= expiry) throw new AppError(410, 'This birthday surprise has completed its journey.')
+        const buffer = result.data
+        if (isExpired(result.expiresAt)) throw new AppError(410, 'This birthday surprise has completed its journey.')
         const match = /^bytes=(\d*)-(\d*)$/.exec(range)
         const size = buffer.byteLength
         const start = match?.[1] ? Number(match[1]) : Math.max(0, size - Number(match?.[2]))
@@ -29,7 +28,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
         return new Response(buffer.slice(start, end + 1), { status: 206, headers })
       }
     }
-    headers.set('Content-Length', String(result.blob.size))
-    return new Response(result.stream, { headers })
+    headers.set('Content-Length', String(result.data.byteLength))
+    return new Response(result.data, { headers })
   } catch (error) { return fail(error) }
 }
