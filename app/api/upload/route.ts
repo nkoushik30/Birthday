@@ -1,7 +1,8 @@
-import { AppError, fail, noStore, requireOrigin, throttle } from '@/lib/access'
+import { AppError, noStore, requireOrigin, throttle } from '@/lib/access'
 import { requireAdmin } from '@/lib/admin'
 import { roleSchema } from '@/lib/model'
 import { stage, storageReady } from '@/lib/storage'
+import { storageFailure } from '@/lib/storage-errors'
 import { MAX_UPLOAD, sanitizePhoto, validateMusic } from '@/lib/uploads'
 
 export const maxDuration = 30
@@ -35,5 +36,5 @@ export async function POST(request: Request) {
     const file = new File(chunks, 'upload', { type: mime })
     const bytes = await (role.data === 'music' ? validateMusic(file) : sanitizePhoto(file))
     return Response.json({ ref: await stage(role.data, bytes) }, { status: 201, headers: noStore })
-  } catch (error) { return fail(error) }
+  } catch (error) { return storageFailure(error) }
 }

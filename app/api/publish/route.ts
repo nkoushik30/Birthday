@@ -1,7 +1,8 @@
-import { AppError, fail, jsonBody, noStore, requireOrigin, throttle } from '@/lib/access'
+import { AppError, jsonBody, noStore, requireOrigin, throttle } from '@/lib/access'
 import { requireAdmin } from '@/lib/admin'
 import { publishSchema } from '@/lib/model'
 import { publishBirthday } from '@/lib/storage'
+import { storageFailure } from '@/lib/storage-errors'
 
 export const maxDuration = 60
 export async function POST(request: Request) {
@@ -17,5 +18,5 @@ export async function POST(request: Request) {
     return Response.json({
       id: saved.id, path, url: new URL(path, shareOrigin).href, expiresAt: saved.expiresAt,
     }, { status: parsed.data.edit ? 200 : 201, headers: noStore })
-  } catch (error) { return fail(error) }
+  } catch (error) { return storageFailure(error) }
 }
