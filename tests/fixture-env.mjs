@@ -1,0 +1,10 @@
+export const fixturePort = 3102
+export const appPort = 3101
+export const appOrigin = `http://localhost:${appPort}`
+export const fixtureOrigin = `http://127.0.0.1:${fixturePort}`
+export const storeHost = 'https://teststore.private.blob.vercel-storage.com'
+export const token = 'vercel_blob_rw_teststore_test-only-credential'
+export const password = 'fixture-password-for-tests'
+export const sessionSecret = 'local-fixture-session-secret-never-use-in-production'
+export const cronSecret = 'local-fixture-cleanup-secret'
+export const clockFile = '.blob-test/clock'
