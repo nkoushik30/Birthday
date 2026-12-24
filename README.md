@@ -43,12 +43,19 @@ Keep the actual URI out of Git and chat. If you use a local MongoDB server for d
 
 ## Deploy to Vercel
 
-1. Commit the source and push it to a GitHub repository. For a new local repository, use `git init -b main`, `git add .`, and `git commit -m "Build WishWithMe"`. Add your empty GitHub repository as `origin` and push with `git push -u origin main`.
-2. In Vercel, choose **Add New → Project**, import the GitHub repository, and choose **Next.js**. Use the repository root, the default install/build commands, and Node.js 22 or 24.
-3. Follow **Connect MongoDB Atlas** above and set `MONGODB_URI` and `MONGODB_DATABASE` in Vercel.
-4. In **Settings → Environment Variables**, configure the secrets above. Set `APP_ORIGIN` to the production domain. If the domain is assigned after the first deployment, set the variable and redeploy.
-5. Deploy the project. Confirm recipients can open production links without Vercel Deployment Protection or a Vercel login. The application password continues to protect the creator and management routes.
-6. In **Settings → Cron Jobs**, confirm Vercel registered `GET /api/cleanup`. The checked-in `vercel.json` schedules cleanup at 04:00 UTC daily. Vercel supplies the `CRON_SECRET` bearer header. Cron runs on production deployments. On Pro, you can change the expression to `0 * * * *` for hourly cleanup.
+1. In Vercel, open your existing **Birthday** project. In **Settings → Git**, confirm the linked repository is `nkoushik30/Birthday` and the production branch is `main`. If you have no project yet, choose **Add New → Project** and import that repository as a Next.js project using the repository root and Node.js 22 or 24.
+2. In Vercel **Settings → Environment Variables**, set the production values from the table above, including `MONGODB_URI`, `MONGODB_DATABASE`, `ADMIN_PASSWORD`, `SESSION_SECRET`, `CRON_SECRET`, and `APP_ORIGIN`. Use the intended production URL for `APP_ORIGIN`.
+3. Create a Vercel access token with access to the team that owns the Birthday project. Obtain the project ID in **Project Settings → General** and the team ID in **Team Settings → General**. You can also link your local checkout with `npx vercel@69.10.0 link`, select the existing Birthday project, and read `projectId` and `orgId` from the generated `.vercel/project.json`.
+4. In GitHub **Birthday → Settings → Secrets and variables → Actions**, create the following repository secrets. You can alternatively put the secrets in a GitHub environment named `production`.
+
+   | GitHub Actions secret | Value |
+   | --- | --- |
+   | `VERCEL_TOKEN` | The Vercel access token |
+   | `VERCEL_ORG_ID` | The Vercel team ID or the linked project’s `orgId` |
+   | `VERCEL_PROJECT_ID` | The Birthday Vercel project ID |
+
+5. In GitHub **Actions → Verify and deploy to Vercel**, choose **Run workflow** on `main`. Future pushes to `main` deploy after linting, type checks, unit tests, and the production build pass. Pull requests run the same checks with no deployment access. The production job links to the deployment it creates. The `git.deploymentEnabled` setting in `vercel.json` disables Vercel’s parallel Git-triggered deployments so GitHub Actions is the deployment source.
+6. Check the production URL and confirm recipients can open share links without a Vercel login. In **Settings → Cron Jobs**, confirm Vercel registered `GET /api/cleanup`. The checked-in schedule runs daily at 04:00 UTC with the `CRON_SECRET` bearer header. On Pro, you can choose hourly cleanup with `0 * * * *`.
 
 To manually verify the cleanup endpoint with an authorized deployment, load the environment variables locally and run:
 

@@ -1,0 +1,79 @@
+name: Verify and deploy to Vercel
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify WishWithMe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  deploy:
+    name: Deploy Birthday to Vercel
+    needs: verify
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    concurrency:
+      group: vercel-production
+      cancel-in-progress: false
+    environment:
+      name: production
+      url: ${{ steps.deploy.outputs.url }}
+    env:
+      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+    steps:
+      - name: Check Vercel secrets
+        shell: bash
+        run: |
+          missing=0
+          for variable in VERCEL_ORG_ID VERCEL_PROJECT_ID VERCEL_TOKEN; do
+            if [[ -z ${!variable} ]]; then
+              echo "::error::Set the ${variable} GitHub Actions secret for this repository or its production environment."
+              missing=1
+            fi
+          done
+          exit "$missing"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Pull the linked Vercel project settings
+        run: npx --yes vercel@69.10.0 pull --yes --environment=production --token "$VERCEL_TOKEN"
+      - name: Build for Vercel production
+        run: npx --yes vercel@69.10.0 build --prod --token "$VERCEL_TOKEN"
+      - name: Deploy the production build
+        id: deploy
+        shell: bash
+        run: |
+          deployment_url=$(npx --yes vercel@69.10.0 deploy --prebuilt --prod --token "$VERCEL_TOKEN")
+          if [[ "$deployment_url" != https://* || "$deployment_url" == *$'\n'* ]]; then
+            echo "::error::Vercel did not return a deployment URL."
+            exit 1
+          fi
+          printf 'url=%s\n' "$deployment_url" >> "$GITHUB_OUTPUT"
